@@ -568,8 +568,7 @@ class IndexSchedule:
         total = _narrow(count)
         cs = stream.cluster_size
         units = int(_launch_units(self, total, max_ctas, cs))
-        if self.index_limit(count, units, cs) > INT32_MAX:
-            raise ValueError(f"the space's {count} items exceed what a launch indexes in Int32")
+        _check_assignment_limit(self, count, units, cs)
         if decode is None and mapping.decodes_any_index:
 
             def decode(index):
@@ -747,6 +746,134 @@ class StaticPersistent(IndexSchedule):
         return index + problem.units()
 
 
+def _select_int(cond, a, b):
+    if isinstance(cond, bool):
+        return a if cond else b
+    return cutlass.select_(cond, Int32(a), Int32(b))
+
+
+def _folded_bounds(problem):
+    """Return the two ascending slices ``[s0, e0)`` and ``[s1, e1)`` owned by this worker.
+
+    Splits ``[0, total)`` into a front half ``[0, mid)`` and back half ``[mid, total)``, divides
+    each half evenly across ``w = problem.units()`` workers, and pairs front slice ``u`` with
+    back slice ``w - 1 - u``. Uses ``mid = total - total // 2`` to avoid ``int32`` overflow up to
+    ``INT32_MAX``.
+    """
+    total = problem.total
+    w = problem.units()
+    u = problem.first_unit()
+    tail = total // 2
+    mid = total - tail
+    q0 = mid // w
+    r0 = mid - q0 * w
+    s0 = u * q0 + cutlass.min(u, r0)
+    e0 = s0 + q0 + _select_int(u < r0, 1, 0)
+    v = w - 1 - u
+    q1 = tail // w
+    r1 = tail - q1 * w
+    s1 = mid + v * q1 + cutlass.min(v, r1)
+    e1 = s1 + q1 + _select_int(v < r1, 1, 0)
+    return s0, e0, s1, e1, total
+
+
+@dataclass(frozen=True)
+class FoldedPartition(IndexSchedule):
+    """Static persistent schedule that balances causal load across workers by folding ``m`` in half.
+
+    Under causal masking, early ``m`` tiles are cheap and late ``m`` tiles are expensive. Instead
+    of giving worker 0 only cheap tiles and the last worker only expensive ones, this splits
+    ``[0, m_tiles)`` down the middle and pairs worker ``u``'s slice from the front with the
+    mirrored slice from the back.
+
+    For example, 16 tiles across 4 workers::
+
+        worker 0: [0, 1] + [14, 15]   (cheapest + most expensive)
+        worker 1: [2, 3] + [12, 13]
+        worker 2: [4, 5] + [10, 11]
+        worker 3: [6, 7] + [ 8,  9]   (middle + middle)
+
+    Each worker visits its tiles in strictly ascending order with fixed, deterministic ownership
+    (no runtime atomics). Requires a plain ``Raster()`` mapping; ``(n, l)`` map directly to
+    ``(blockIdx.y, blockIdx.z)`` and ``units = min(m_tiles, max_units)`` workers launch along
+    ``blockIdx.x`` (scaled by cluster size ``cs`` for multi-CTA clusters like ``CtaPair()``).
+    """
+
+    def index_limit(self, total, units, cs: int):
+        return cutlass.max(total, units * cs)
+
+    def first_index(self, problem):
+        s0, e0, s1, e1, total = _folded_bounds(problem)
+        seg1_or_done = _select_int(s1 < e1, s1, total)
+        return _select_int(s0 < e0, s0, seg1_or_done)
+
+    def next_index(self, index, problem):
+        _, e0, s1, e1, total = _folded_bounds(problem)
+        nxt = index + 1
+        seg1_or_done = _select_int(s1 < e1, s1, total)
+        in_seg1 = _select_int(nxt < e1, nxt, total)
+        after_seg0 = _select_int(index < e0, seg1_or_done, in_seg1)
+        return _select_int(nxt < e0, nxt, after_seg0)
+
+    def _check_stream(self, stream):
+        if not _plain_raster(stream.mapping):
+            raise ValueError(
+                f"{self.describe()} reads (n, l) from blockIdx: it needs the plain Raster() "
+                f"mapping, not {stream.describe()}"
+            )
+
+    def _index_count(self, count64, space):
+        return _axis_index_count(count64, space[0])
+
+    def _grid(self, problem, units):
+        em, en, el = problem.space
+        if isinstance(en, int) and en > MAX_GRID_YZ:
+            raise ValueError(f"{self.describe()} launches n_tiles={en} on gridDim.y (max {MAX_GRID_YZ})")
+        if isinstance(el, int) and el > MAX_GRID_YZ:
+            raise ValueError(f"{self.describe()} launches l={el} on gridDim.z (max {MAX_GRID_YZ})")
+        cs = problem.cs
+        if all(isinstance(e, int) for e in (em, en, el, units)):
+            return (cs, 1, 1) if min(em, en, el) <= 0 else (units * cs, en, el)
+        nonempty = (Int32(em) > 0) & (Int32(en) > 0) & (Int32(el) > 0)
+        return (
+            Int32(cutlass.select_(nonempty, Int32(units * cs), Int32(cs))),
+            Int32(cutlass.select_(nonempty, Int32(en), Int32(1))),
+            Int32(cutlass.select_(nonempty, Int32(el), Int32(1))),
+        )
+
+    def _first_words(self, problem):
+        bidx, bidy, bidz = cute.arch.block_idx()
+        return Int32(problem._in_units(bidx)), Int32(bidy), Int32(bidz)
+
+    def _decode(self, index, problem, state):
+        _, n, li = problem.first_words
+        return (index, n, li), state
+
+    def _assignment(self, stream, space, max_ctas, decode) -> list[list[tuple]]:
+        if decode is not None:
+            raise ValueError(f"{self.describe()} reads (n, l) from blockIdx; drop decode")
+        bound = BoundWork(stream, stream.mapping.bind(space), None, max_ctas)
+        total = bound.total
+        cs = bound.cs
+        units = int(_launch_units(self, total, bound.max_ctas, cs))
+        _check_assignment_limit(self, int(bound.count64), units, cs)
+        _, en, el = self._grid(bound, units)
+        rows = []
+        for li in range(el):
+            for n in range(en):
+                for unit in range(units):
+                    problem = _HostProblem(bound.space, total, cs, units, unit)
+                    items = []
+                    idx = int(self.first_index(problem))
+                    for _ in range(total):
+                        if idx >= total:
+                            break
+                        items.append((idx, (idx, n, li)))
+                        idx = int(self.next_index(idx, problem))
+                    rows += [list(items) for _ in range(cs)]
+        return rows
+
+
 @dataclass(frozen=True)
 class TilePersistent(IndexSchedule):
     """Persistent along one ``axis`` of a plain ``Raster()`` tile space, the other two fixed per
@@ -835,10 +962,7 @@ class TilePersistent(IndexSchedule):
 
     def _index_count(self, count64, space):
         # The stream's index is the axis coordinate; an empty space has none.
-        extent = space[AXES.index(self.axis)]
-        if isinstance(count64, int):
-            return extent if count64 > 0 else 0
-        return cutlass.select_(count64 > 0, Int64(extent), Int64(0))
+        return _axis_index_count(count64, space[AXES.index(self.axis)])
 
     def _grid(self, problem, units):
         _check_single_cta(problem.stream, problem.cs)
@@ -1384,6 +1508,17 @@ def _launch_units(schedule, total, max_ctas, cs: int):
     return schedule.launch_units(total, cap)
 
 
+def _axis_index_count(count64, extent):
+    if isinstance(count64, int):
+        return extent if count64 > 0 else 0
+    return cutlass.select_(count64 > 0, Int64(extent), Int64(0))
+
+
+def _check_assignment_limit(schedule, count: int, units: int, cs: int) -> None:
+    if schedule.index_limit(count, units, cs) > INT32_MAX:
+        raise ValueError(f"the space's {count} items exceed what a launch indexes in Int32")
+
+
 def _narrow(count):
     """The Int32 item count from ``count64``. A count past ``INT32_MAX`` saturates; the launch
     rejects such a space (``BoundWork.grid``), so no launched kernel sees a truncated count."""
@@ -1489,14 +1624,16 @@ def _local_item(stream, index, problem, state):
     return index, *stream.schedule._decode(index, problem, state)
 
 
-def _local_start(stream, first, problem):
+def _local_start(stream, problem):
     """``(problem, index, words, state)`` a local-mode role starts with, from the unit's first
-    index. The readiness hook runs before the limit read, ``start`` and any decode; the returned
-    problem carries the limited total. The cursor and ``single_item`` share this, so a raw role
-    sees what a managed role would."""
+    index. The readiness hook runs before the limit read, ``first_index``, ``start`` and any
+    decode; the returned problem carries the limited total so schedules whose ``first_index``
+    reads ``problem.total`` (such as ``FoldedPartition``) partition the limited range. The cursor
+    and ``single_item`` share this, so a raw role sees what a managed role would."""
     if stream.ready is not None:
         stream.ready.wait()
     problem = problem._limited()
+    first = Int32(stream.schedule.first_index(problem))
     state = _start(stream.mapping, problem.space)
     return problem, *stream.schedule._first_item(first, problem, state)
 
@@ -1535,9 +1672,8 @@ def _check_plain(stream, method: str):
 
 def _single_item(stream, problem):
     """``(valid, item)`` of a ``OneShot`` unit, decoded as a local cursor would."""
-    first = Int32(stream.schedule.first_index(problem))
     limited = problem.limit is not None
-    problem, index, words, _ = _local_start(stream, first, problem)
+    problem, index, words, _ = _local_start(stream, problem)
     valid = index < problem.total
     if _tile_grid(stream) and stream.schedule.grid != "auto" and not limited:
         # The grid holds one CTA per item, so only an empty space's one CTA has no item: a test
@@ -1763,17 +1899,19 @@ class WorkCursor:
         only the scheduler's cursor keeps a decode state."""
         rec = _CursorRecord(trace.role_name, stream.name or "work", trace=trace)
         trace.checks.append(rec.check)
-        first = Int32(stream.schedule.first_index(problem))
-        cur = WorkCursor(stream, problem, end, first, (), rec)
+        cur = WorkCursor(stream, problem, end, Int32(0), (), rec)
         if end is None:
-            cur._problem, cur.index, cur._words, cur._state = _local_start(stream, first, problem)
+            cur._problem, cur.index, cur._words, cur._state = _local_start(stream, problem)
         elif not _publishes_first(stream):
+            first = Int32(stream.schedule.first_index(problem))
+            cur.index = first
             cur._words, state = stream.schedule._decode(first, problem, _start(stream.mapping, problem.space))
             if scheduler:
                 cur._state = state
         elif scheduler:
             # scheduler_role runs the hooks and start(), then publishes and receives the first item
             # (and opens its range through _enter_item()).
+            cur.index = Int32(stream.schedule.first_index(problem))
             cur._words = (Int32(0),) * stream.mapping.words
             return cur
         else:
