@@ -712,7 +712,9 @@ class HandleRecord(Lifetime):
     # (op, site, epochs apart) of the first later wait on its own end (and slot) whose epoch is
     # ready only after this handle closes (``_End._check_hold``), or None.
     held_across: tuple | None = None
-    # A span's loop body when it signals in that loop's last trip: it is held until the loop ends.
+    # A span's loop body when commit(i)/release(i) closed it there, signaling in the last trip.
+    closed_in: object = None
+    # That loop body when it runs more than one trip: the span is held until the loop ends.
     held_in: object = None
 
 
@@ -747,6 +749,7 @@ class _Stage:
         (``h.view("A", None, None, kb)`` is ``tCrA[None, None, kb, h.index]``). ``read``/
         ``write`` with ``by`` ("threads", "tma", "umma") annotate the access for the alias
         diagnostic."""
+        self._check_live("view()")
         key, b = self._buffer(name)
         part = self._end._views.get(key)
         tensor, axis = (part.tensor, part.axis) if part is not None else (b.tensor, b.axis)
@@ -761,8 +764,25 @@ class _Stage:
         elsewhere (for example a TMA copy function that selects the stage itself). No IR."""
         if not (read or write):
             raise ValueError("access() needs read=True and/or write=True")
+        self._check_live("access()")
         _, b = self._buffer(name)
         self._record_access(b, read, write, by)
+
+    def _check_live(self, op: str):
+        """Raise if ``op`` uses the stage after its handle closed. A span closed by
+        ``commit(i)``/``release(i)`` signals only in its loop's last trip: a use after the close
+        directly in that loop body runs after the signal there, but one nested in a branch or an
+        inner loop of the body may run only on earlier trips (or never, in a one-trip loop), so
+        it is not checked."""
+        rec = self._owner()
+        if rec is None or rec.closed_at is None:
+            return
+        if rec.closed_in is not None and rec.closed_in in self._end._trace.blocks()[1:]:
+            return
+        raise ProtocolError(
+            f"{self._end._trace.role_name}: {self.describe()} {self._origin} is used ({op}) at "
+            f"{user_site()} after its handle closed ({rec.closed_op} at {rec.closed_at}). " + self._closed_hint
+        )
 
     def _buffer(self, name):
         buffers, chan = self._end._buffers, self._end._chan
@@ -803,6 +823,11 @@ class Handle(_Stage):
     ``span``) also covers its closing signal, which a ``with`` block runs implicitly; a
     ``commit``/``release`` that passes its own replaces it.
     """
+
+    _closed_hint = (
+        "Use a stage only before its handle closes (commit, release or retire); with signal=False, close "
+        "after the stage's last use, and the raw signal may come later"
+    )
 
     def __init__(self, end, index, phase, label, is_producer: bool, opened: bool = True, skip=None):
         self._end = end
@@ -881,6 +906,7 @@ class Handle(_Stage):
         """This stage's canonical view, or ``{name: view}`` for multiple buffers. Each view
         keeps every mode but the stage mode. This records an unannotated use; for aliased
         storage prefer ``view(..., read=/write=)``."""
+        self._check_live("data")
         buffers = self._end._buffers
         if not buffers:
             raise ProtocolError(f"channel {self._end._chan.name} has no bound buffer")
@@ -895,6 +921,10 @@ class Handle(_Stage):
 
     def _owner(self):
         return self.rec
+
+    @property
+    def _origin(self) -> str:
+        return f"opened at {self.rec.site}"
 
     def _close_skip(self, skip_fence, reason, op: str, allowed=("before",)):
         """The ``FenceSkip`` of a closing call: its own, else the opening call's."""
@@ -1088,8 +1118,9 @@ class Span(Handle):
                 raise ProtocolError(
                     f"{self._where(f'{op}(i)')} is in another loop than begin() at {progress.begin_site}"
                 )
+            self.rec.closed_in = progress.loop  # signals only in the loop's last trip
             if trips > 1:
-                self.rec.held_in = progress.loop  # signals only in the loop's last trip
+                self.rec.held_in = progress.loop
         self._close(
             producer,
             op if signal else f"{op}(raw signal)",
@@ -1115,6 +1146,8 @@ class Preview(_Stage):
 
     Raw state: ``index`` (stage or slot) and ``phase`` (the parity it waited on).
     """
+
+    _closed_hint = "Use a preview only before the wait that owns its epoch releases it"
 
     def __init__(self, end, index, phase, slot):
         self._end = end
@@ -1171,22 +1204,20 @@ class Preview(_Stage):
     def _owner(self):
         return self._owner_rec
 
+    @property
+    def _origin(self) -> str:
+        return f"taken at {self._site}"
+
     def _record_access(self, b: StageBuffer, read: bool, write: bool, by):
-        who, site = self._end._trace.role_name, user_site()
         if current_block() != self._block:
             raise ProtocolError(
-                f"{who}: {self.describe()} taken at {self._site} is used at {site} in a different "
-                "dynamic region (loop or branch); a region running more often would read an "
-                "epoch the preview never waited for. Use a preview where it was taken"
-            )
-        owner = self._owner_rec
-        if owner is not None and owner.closed_at is not None:
-            raise ProtocolError(
-                f"{who}: {self.describe()} taken at {self._site} is used at {site}, after its "
-                f"epoch was handed back ({owner.closed_op} at {owner.closed_at}): a stale preview"
+                f"{self._end._trace.role_name}: {self.describe()} taken at {self._site} is used at "
+                f"{user_site()} in a different dynamic region (loop or branch); a region running "
+                "more often would read an epoch the preview never waited for. Use a preview where "
+                "it was taken"
             )
         ev = super()._record_access(b, read, write, by)
-        if owner is None:
+        if self._owner_rec is None:
             self._events.append(ev)
 
     def _adopt(self, rec: HandleRecord):
