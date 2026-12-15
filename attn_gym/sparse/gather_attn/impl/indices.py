@@ -1,4 +1,4 @@
-"""Triton index construction for the FA4 gather-attention adapter."""
+"""Triton index construction for the native warpdrive sparse MLA gather-attention adapter."""
 
 import torch
 import triton
@@ -74,7 +74,7 @@ def build_gather_indices(
     *,
     has_local: bool = True,
 ) -> Tensor:
-    """Build FA4's padded indices relative to each document's [local KV; sparse KV] pool.
+    """Build CuTe MLA's padded indices relative to each document's [local KV; sparse KV] pool.
 
     Each row lists its document-clipped sliding window, then sparse selections after
     local KV, padded to a multiple of 128 with -1.
@@ -82,7 +82,7 @@ def build_gather_indices(
     batch, tokens, topk = kv_indices.shape
     kv_tokens = sparse_kv_len + (tokens if has_local else 0)
     if max(tokens, kv_tokens) >= 2**31:
-        raise ValueError("Query and combined KV capacity must fit in int32 FA4 lengths.")
+        raise ValueError("Query and combined KV capacity must fit in int32 CuTe MLA lengths.")
     slots = triton.cdiv(max(sliding_window_size + topk, 1), 128) * 128
     indices = kv_indices.new_empty((batch, tokens, slots), dtype=torch.int32)
     if batch * tokens == 0:
