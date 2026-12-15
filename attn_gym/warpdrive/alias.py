@@ -3,7 +3,7 @@
 The diagnostic models single-CTA kernels and accesses annotated with ``tmem.view/access``
 or ``handle.view/access``. Footprints cover regions or buffer stages, optionally narrowed
 by TMEM lanes and columns per warp. A conflict needs overlapping footprints, a write and
-two distinct declared names.
+two declared names, or one buffer bound by several channels and reached through two of them.
 
 Same-channel/slot handles order whole-region handoffs only when accesses complete before
 the closing signal. Other pairs use a happens-before graph: channel edges match epochs,
@@ -14,8 +14,9 @@ Reports distinguish:
 
 * ``potential hazard``: a conflicting pair with an established missing edge;
 * ``unverified``: an invisible access or edge, a cluster, or unknown epoch correspondence.
-  Prologues, peeled iterations, raw state, exclusive-ring skips and round-robin instances
-  can make traced epochs incomparable;
+  Prologues, peeled iterations, raw state, exclusive-ring skips, round-robin instances and
+  branches (or unmatched loops) before an exchange can make traced epochs incomparable
+  (``_Shift``);
 * ``no hazard found``: no hazard among annotated accesses, not a proof.
 
 ``alias_check="warn"`` adds the report to ``describe()`` and warns once about findings.
@@ -31,7 +32,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cache, cached_property
-from itertools import combinations
+from itertools import chain, combinations
 from typing import TYPE_CHECKING
 
 from cutlass import cute
@@ -390,6 +391,8 @@ def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
     for xn, yn in combinations(kernel._ws_results.smem, 2):
         if smem_overlap(kernel, xn, yn):
             pairs.append(("smem", (yn, xn)))
+    # A buffer bound by several channels overlaps itself across them, like a declared overlap.
+    pairs += [("smem", (name, name)) for name, res in kernel._ws_results.smem.items() if len(set(res.channels)) > 1]
     return pairs
 
 
@@ -879,6 +882,52 @@ def _unroll(role: RoleEvents, items: int) -> tuple[list[tuple[int, int]], list[_
     return out, scopes
 
 
+class _Shift:
+    """Whether an epoch edge between two roles' traced channel ops keeps its ordinal pairing.
+
+    Edges pair the k-th close with the open the same number of exchanges later, in trace order.
+    A region that holds an earlier op of a role without enclosing a later one (a branch, or a loop
+    of any trip count) may run a different number of exchanges in each role and so shift that
+    later op's runtime epoch: a skipped optional acquire leaves a later one the initial credit.
+    So may an op's own branch when a loop repeats it, since the trace unrolls both trips through
+    one region. An edge with a shifted end is trusted only when both roles reach the channel
+    through the same region shapes and every shifting region is a loop: matching loops are taken
+    to run the same trips, the assumption liveness makes, and loop bounds are never read. A
+    branch never keeps a shifted edge, since complementary predicates mirror its structure but
+    not its runs. Other shifted edges are guesses, which leave the pair unverified."""
+
+    def __init__(self, graph, label: str, src, closes: dict, dst, opens: dict, span):
+        self.graph, self.src, self.dst = graph, src, dst
+        self.why = f"{label}: an earlier branch or unmatched loop may change which epoch this exchange is"
+        flat_c = [p for i in span for p in closes.get(i, [])]
+        flat_o = [p for i in span for p in opens.get(i, [])]
+        self.shape_c, self.shape_o = self._shape(src, flat_c), self._shape(dst, flat_o)
+        self.mirrored = self.shape_c == self.shape_o
+        self.ordinal_c = {p: k for k, p in enumerate(flat_c)}
+        self.ordinal_o = {p: k for k, p in enumerate(flat_o)}
+
+    def _shape(self, role, positions) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+        """Per position: the kinds of its enclosing regions, and the kinds of the regions that
+        may shift it: one that holds an earlier position without enclosing it, and each of its
+        own non-loop regions nested in a loop."""
+        out, earlier = [], set()
+        for p in positions:
+            where = role.events[self.graph.seq[id(role)][p][0]].where
+            kinds = tuple(kind for _, kind in where)
+            repeated = [kind for d, kind in enumerate(kinds) if kind != "loop" and "loop" in kinds[:d]]
+            outside = [kind for _, kind in earlier - set(where)]
+            out.append((kinds, tuple(sorted(outside + repeated))))
+            earlier.update(where)
+        return out
+
+    def link(self, close: int, open_: int):
+        shifts = self.shape_c[self.ordinal_c[close]][1] + self.shape_o[self.ordinal_o[open_]][1]
+        if not shifts or (self.mirrored and all(kind == "loop" for kind in shifts)):
+            self.graph._edge(self.src, close, self.dst, open_)
+        else:
+            self.graph.guess_edges.setdefault((id(self.src), close), []).append((self.dst, open_, self.why))
+
+
 class _Graph:
     def __init__(self, roles: list[RoleEvents], items: int, raw_epochs: dict[str, str]):
         self.roles = roles
@@ -959,18 +1008,22 @@ class _Graph:
                         for item in span:
                             self._guess(src, by_item.get(item, []), dst, waits, item, why)
                     elif producer:  # publication: commit k -> wait k of the same item
+                        shift = _Shift(self, label, src, by_item, dst, waits, span)
                         for item in span:
                             cs, ws = by_item.get(item, []), waits.get(item, [])
-                            if len(cs) != len(ws) and cs:
-                                # Only the last wait is known to follow every traced commit.
-                                # Other pairings need guesses.
+                            if len(cs) == len(ws):
+                                for c, w in zip(cs, ws):
+                                    shift.link(c, w)
+                            elif cs:
+                                # Each item's commits and waits are taken to balance at run time, so its
+                                # last wait pairs with its last commit that runs. Only when the last
+                                # traced commit always runs is that wait known to follow every traced
+                                # commit. Other pairings need guesses.
                                 why = _mismatch(label, src, by_item, "commits", dst, waits, "waits")
                                 self._guess(src, cs, dst, waits, item, why)
-                            if not ws:
-                                continue
-                            for k, c in enumerate(cs):
-                                w = ws[k] if len(cs) == len(ws) else ws[-1]
-                                self._edge(src, c, dst, w)
+                                if ws and self._always_runs(src, cs[-1]):
+                                    for c in cs:
+                                        self._edge(src, c, dst, ws[-1])
                     else:
                         self._reuse(src, by_item, dst, waits, chan, label, span)
 
@@ -1004,17 +1057,28 @@ class _Graph:
             ):
                 return
             distance = 1 if chan.fixed else chan.n
+            shift = _Shift(self, label, src, releases, dst, acquires, span)
             for release, acquire in zip(flat_r, flat_a[distance:]):
-                self._edge(src, release, dst, acquire)
+                shift.link(release, acquire)
             return
         # Prologues and peeled iterations leave correspondence unknown. For Slots, the next
-        # item's first acquire still follows every release; other pairings need guesses.
+        # item's first acquire waits for this item's last release that runs (each item's
+        # exchanges balance, as for publication), so it follows every release only when the last
+        # traced one always runs; other pairings need guesses.
         why = _mismatch(label, src, releases, "releases", dst, acquires, "acquires")
         for i in span:
-            self._guess(src, releases.get(i, []), dst, acquires, i, why)
-            nxt = acquires.get(i + 1, [])
-            for r in releases.get(i, []) if chan.fixed and nxt else []:
-                self._edge(src, r, dst, nxt[0])
+            rs, nxt = releases.get(i, []), acquires.get(i + 1, [])
+            self._guess(src, rs, dst, acquires, i, why)
+            if chan.fixed and rs and nxt and self._always_runs(src, rs[-1]):
+                for r in rs:
+                    self._edge(src, r, dst, nxt[0])
+
+    def _always_runs(self, role, p: int) -> bool:
+        """Whether position ``p`` runs in every run of its work item: no branch or loop encloses it
+        inside the item (in the whole role for prologue and epilogue positions)."""
+        where = role.events[self.seq[id(role)][p][0]].where
+        keys = [key for key, _ in where]
+        return len(where) == (keys.index(role.item_key) + 1 if role.item_key in keys else 0)
 
     def _edge(self, src, p, dst, q):
         close = src.events[self.seq[id(src)][p][0]]
@@ -1306,15 +1370,31 @@ def check(view: AccessView) -> AliasReport:
                 f"{type(kernel.cluster).__name__} kernels are not modeled: the diagnostic covers single-CTA kernels"
             )
             continue
-        mine = {n: [a for a in accesses if a.storage == (kind, n)] for n in (x, y)}
-        for n in (x, y):
-            if not mine[n]:
-                res.unverified.append(f"no annotated access to {n}")
+        # The overlap's sides: two names, or one buffer through each channel binding it.
+        if x == y:
+            sides = [(x, c) for c in dict.fromkeys(kernel._ws_results.smem[x].channels)]
+        else:
+            sides = [(x, None), (y, None)]
+        mine = {
+            (n, chan): [a for a in accesses if a.storage == (kind, n) and (chan is None or a.handle.chan.name == chan)]
+            for n, chan in sides
+        }
+        for (n, chan), annotated in mine.items():
+            label = n if chan is None else f"{n} through {chan}"
+            if not annotated:
+                res.unverified.append(f"no annotated access to {label}")
             for role in roles:
-                raw = [e for e in role.events if e.kind == "raw" and e.data["storage"] == (kind, n)]
-                if raw and not any(a.role is role for a in mine[n]):
-                    res.unverified.append(f"{role.name} acquires {n} without annotating its accesses @ {raw[0].site}")
-        for a in mine[x] + mine[y]:
+                raw = [
+                    e
+                    for e in role.events
+                    if e.kind == "raw" and e.data["storage"] == (kind, n) and chan in (None, e.data.get("chan"))
+                ]
+                own = [a for a in annotated if a.role is role]
+                if unannotated := [e for e in raw if not _annotated_by(e, own)]:
+                    res.unverified.append(
+                        f"{role.name} acquires {label} without annotating its accesses @ {unannotated[0].site}"
+                    )
+        for a in chain.from_iterable(mine.values()):
             if a.role.raw:
                 res.unverified.append(f"raw role {a.role.name}: its synchronization is not visible")
         if kind == "smem":
@@ -1323,20 +1403,44 @@ def check(view: AccessView) -> AliasReport:
                 res.unverified.append(found)
             elif found is not None:
                 res.findings.append(found)
-        for a in mine[x]:
-            for b in mine[y]:
-                if not (a.write or b.write) or a.role.raw or b.role.raw:
-                    continue
-                warp_pairs = _conflicts(a, b)
-                if not warp_pairs:
-                    continue
-                res.pairs += 1
-                found = _order(a, b, warp_pairs, get_graph, raw_epochs)
-                if isinstance(found, str):
-                    res.unverified.append(found)
-                elif found is not None and all(f.text != found.text for f in res.findings):
-                    res.findings.append(found)
+        for a, b in _access_pairs(mine):
+            if not (a.write or b.write) or a.role.raw or b.role.raw:
+                continue
+            warp_pairs = _conflicts(a, b)
+            if not warp_pairs:
+                continue
+            res.pairs += 1
+            found = _order(a, b, warp_pairs, get_graph, raw_epochs)
+            if x == y and isinstance(found, Finding):
+                # The graph orders accesses only through channels: barriers, branches or
+                # sub-stage footprints may still separate two channels binding one buffer.
+                found = f"{found.text}; ordering outside channel paths is not modeled"
+            if isinstance(found, str):
+                res.unverified.append(found)
+            elif found is not None and all(f.text != found.text for f in res.findings):
+                res.findings.append(found)
     return AliasReport(results)
+
+
+def _annotated_by(raw: Event, accesses: list[Access]) -> bool:
+    """Whether the role's annotated ``accesses`` cover raw use ``raw``: a raw stage use is
+    covered only by an annotation through the same handle, or the same slot of its ``Slots``
+    channel, never by one elsewhere in the role. A raw TMEM view has no handle, so any annotation
+    of the region by the role covers it."""
+    if raw.data["storage"][0] == "tmem":
+        return bool(accesses)
+    rec, slot = raw.data["handle"], raw.data["slot"]
+    return any(
+        (rec is not None and a.handle is rec)
+        or (slot is not None and a.slot == slot and a.handle is not None and a.handle.chan.name == raw.data["chan"])
+        for a in accesses
+    )
+
+
+def _access_pairs(mine: dict[tuple, list[Access]]):
+    """Access pairs across the overlap's sides. A buffer overlapping itself (bound by several
+    channels) pairs only accesses through different channels; its own channel orders the rest."""
+    return ((a, b) for group, other in combinations(mine.values(), 2) for a in group for b in other)
 
 
 def _order(a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, str]) -> Finding | str | None:

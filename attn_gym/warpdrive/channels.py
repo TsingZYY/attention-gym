@@ -808,7 +808,9 @@ class _Stage:
         )
 
     def _record_raw(self, b: StageBuffer):
-        self._end._trace.event("raw", storage=("smem", b.storage), chan=self._end._chan.name)
+        self._end._trace.event(
+            "raw", storage=("smem", b.storage), chan=self._end._chan.name, slot=self._slot, handle=self._owner()
+        )
 
 
 class Handle(_Stage):

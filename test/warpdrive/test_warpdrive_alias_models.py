@@ -1112,6 +1112,88 @@ def test_initial_empty_stage_does_not_order_two_readers(guarded):
     assert op.checks().aliases[("P", "S")] == "potential hazard", alias_section(op)
 
 
+# Two channels binding one buffer overlap themselves (X ~ X).
+
+ACROSS_CHANNELS = r"no channel path orders them; ordering outside channel paths"
+SHIFTED = r"a\[0\]: an earlier branch or unmatched loop may change which epoch"
+
+
+class SlotsSharingOneBuffer(Model):
+    """Two Slots channels bind X: ``prod`` writes slot 0 through ``a`` then ``b``."""
+
+    # - unordered: base path; no channel path orders b's write after cons's read of a.
+    # - ordered: second a.produce(0) waits for cons to release the first exchange before b writes.
+    # - raw_other_slot: cons annotates slot 1 of a, then reads slot 0 via unannotated h.data.
+    # - shifted_if: conditional extra a exchange before the main one may shift which epoch pairs.
+    # - unequal_pub: 2 commits (last conditional) vs 3 consumes (2 conditional) leaves last commit unlinked.
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.a = Slots(2, Threads, Threads, buffer=x)
+        self.b = Slots(2, Threads, Threads, buffer=x)
+
+    def layouts(self):
+        return {"X": cute.make_layout((64, 2))}
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, a: Producer, b: Producer):
+        lane = cute.arch.lane_idx()
+        m = self.mode
+        if cutlass.const_expr(m == "raw_other_slot"):
+            with a.produce(1) as h:
+                h.view(write=True)[lane] = ctx.n
+        if cutlass.const_expr(m == "shifted_if"):
+            if ctx.n > 0:
+                with a.produce(0) as h0:
+                    h0.view(write=True)[lane] = ctx.n
+        with a.produce(0) as h:
+            h.view(write=True)[lane] = ctx.n
+        if cutlass.const_expr(m == "ordered"):
+            with a.produce(0):  # waits for cons to release the first exchange
+                pass
+        with b.produce(0) as h:
+            h.view(write=True)[lane] = ctx.n + 1
+        if cutlass.const_expr(m == "unequal_pub"):
+            if ctx.n > 0:
+                with a.produce(0):
+                    pass
+        return a, b
+
+    @role(warps=1)
+    @cute.jit
+    def cons(self, ctx, *, a: Consumer, b: Consumer):
+        lane = cute.arch.lane_idx()
+        m = self.mode
+        if cutlass.const_expr(m == "raw_other_slot"):
+            with a.consume(1) as h:
+                h.view(read=True)[lane]
+        if cutlass.const_expr(m == "unequal_pub"):
+            if ctx.n == 1:
+                with a.consume(0):
+                    pass
+            if ctx.n > 1:
+                with a.consume(0):
+                    pass
+        with a.consume(0) as h:
+            if cutlass.const_expr(m == "raw_other_slot"):
+                h.data[lane]
+            else:
+                h.view(read=True)[lane]
+        if cutlass.const_expr(m == "ordered"):
+            with a.consume(0):
+                pass
+        elif cutlass.const_expr(m == "shifted_if"):
+            if ctx.n > 0:
+                with a.consume(0):
+                    pass
+        with b.consume(0) as h:
+            h.view(read=True)[lane]
+        return a, b
+
+
 HAZARD, UNVERIFIED, SAFE = "potential hazard", "unverified", "no hazard found"
 CHANNEL = r"no channel path orders them \[channel\]"
 VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
@@ -1175,6 +1257,23 @@ VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
         "s: round-robin ring, epochs alternate between instances",
     ),
     "round_robin_early_read": (lambda: RoundRobinRoundTrip(early=True), "P ~ S", HAZARD, CHANNEL),
+    # One buffer bound by two channels (X ~ X): channel-ordered is safe; unordered,
+    # raw-on-other-slot, shifted-epoch, and conditional-last-commit cases are unverified.
+    "buffer_across_slots_ordered": (lambda: SlotsSharingOneBuffer("ordered"), "X ~ X", SAFE, ""),
+    "buffer_across_slots_unordered": (lambda: SlotsSharingOneBuffer("unordered"), "X ~ X", UNVERIFIED, ACROSS_CHANNELS),
+    "buffer_raw_annotated_on_another_slot": (
+        lambda: SlotsSharingOneBuffer("raw_other_slot"),
+        "X ~ X",
+        UNVERIFIED,
+        r"cons acquires X through a without annotating its accesses",
+    ),
+    "buffer_shifted_if_before_reuse": (lambda: SlotsSharingOneBuffer("shifted_if"), "X ~ X", UNVERIFIED, SHIFTED),
+    "buffer_unequal_count_publication": (
+        lambda: SlotsSharingOneBuffer("unequal_pub"),
+        "X ~ X",
+        UNVERIFIED,
+        r"a\[0\]: \w+ \w+ [23] vs \w+ \w+ [23] per traced work item",
+    ),
 }
 
 
