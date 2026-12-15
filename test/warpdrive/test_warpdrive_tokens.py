@@ -393,7 +393,7 @@ class PreviewOverlap(Toy):
         return c
 
 
-@pytest.mark.parametrize("consumer, expected", [(Threads, "no hazard found"), (Umma, "potential hazard")])
+@pytest.mark.parametrize("consumer, expected", [(Threads, "no hazard found"), (Umma, "unverified")])
 def test_preview_reads_are_checked_against_the_owning_release(consumer, expected):
     op = PreviewOverlap(consumer)
     with warnings.catch_warnings():
@@ -401,7 +401,7 @@ def test_preview_reads_are_checked_against_the_owning_release(consumer, expected
         compile_toy(op, op.label)
     text = alias_section(op)
     assert re.search(rf"(P ~ Q|Q ~ P) \(smem\)  {expected}", text), text
-    if consumer is Umma:  # the Umma release does not publish the preview's thread read
+    if consumer is Umma:  # the Umma release publishes the preview's thread read only after an unseen warp sync
         assert "cons read P by threads" in text and "[commit]" in text, text
 
 

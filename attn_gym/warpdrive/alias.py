@@ -364,6 +364,18 @@ def _overlap(a: range | None, b: range | None) -> bool:
     return max(a.start, b.start) < min(a.stop, b.stop)
 
 
+def smem_overlap(kernel, xn: str, yn: str) -> bool:
+    """SMEM buffers ``xn`` and ``yn`` share a root allocation and may share bytes (a buffer
+    overlaps itself). Each extent runs from the root's first byte to the buffer's ``nbytes``,
+    which counts a composed layout's offset, so the test may find an overlap the layouts do not
+    have but never misses one."""
+    buffers, resolved = kernel._ws_smem_buffers, kernel._ws_results.smem
+    x, y = resolved[xn].nbytes, resolved[yn].nbytes
+    return buffers[xn].root is buffers[yn].root and _overlap(
+        range(x) if x is not None else None, range(y) if y is not None else None
+    )
+
+
 def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
     pairs = []
     plan = kernel.tmem_plan
@@ -375,12 +387,8 @@ def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
             xs, ys = spans[: x.slots], spans[x.slots :]
             if any(_overlap(p, q) for p in xs for q in ys):
                 pairs.append(("tmem", (y.name, x.name)))
-    buffers = kernel._ws_smem_buffers
-    for (xn, x), (yn, y) in combinations(kernel._ws_results.smem.items(), 2):
-        if buffers[xn].root is buffers[yn].root and _overlap(
-            range(x.nbytes) if x.nbytes is not None else None,
-            range(y.nbytes) if y.nbytes is not None else None,
-        ):
+    for xn, yn in combinations(kernel._ws_results.smem, 2):
+        if smem_overlap(kernel, xn, yn):
             pairs.append(("smem", (yn, xn)))
     return pairs
 
@@ -530,6 +538,13 @@ def _load_waited(a, between: list, signal_fences, role_warps) -> bool:
     return access_warps(a.parts, role_warps) <= waited
 
 
+# What each lane must do before an Umma signal's elected commit can publish its own access.
+_UMMA_PUBLISHES = {
+    "smem": "each lane runs fence_async_shared() before an async-proxy access",
+    "tmem": "each lane waits for its tcgen05.ld/st (tcgen05.wait::ld/st)",
+}
+
+
 def completion(
     a,
     other,
@@ -579,6 +594,15 @@ def completion(
         return Finding(
             HAZARD,
             f"tcgen05.mma completes only through tcgen05.commit, not this {signal} signal",
+            "commit",
+        )
+    if mech == "Umma" and a.storage[0] in _UMMA_PUBLISHES:
+        # Valid when each lane completes its access and the warp synchronizes before the elected
+        # commit; the trace sees no warp sync (fences.py).
+        return Finding(
+            UNVERIFIED,
+            f"a {signal} signal publishes this thread's access only if {_UMMA_PUBLISHES[a.storage[0]]}, then "
+            "the warp synchronizes before the elected commit, which is not checked",
             "commit",
         )
     if mech not in THREAD_SIGNALS:
