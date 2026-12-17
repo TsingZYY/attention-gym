@@ -36,6 +36,7 @@ from attn_gym.warpdrive import (
     fence_async_shared,
     named_barrier,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.alias import RoleEvents, completion
 from attn_gym.warpdrive.protocol import Event
@@ -1500,3 +1501,81 @@ def test_span_read_after_counted_loop_is_ordered():
     compile_probe(op)
     assert op.checks().aliases == {("Y", "X"): "no hazard found"}
     raises_protocol("no channel path orders them", lambda: compile_probe(SpanReadAfterLoop(True, alias_check="strict")))
+
+
+# Role-body self.buffer() calls outside a buffer's binding channels are listed as inspection findings.
+
+RAW_BUFFER_REASON = "test: a raw barrier orders this read"
+
+
+class UnboundBufferReader(Model):
+    """``prep`` publishes X to ``softmax`` through ``meta``; ``mode`` controls whether the unbound
+    ``mma`` role or the bound ``softmax`` role calls ``self.buffer()``."""
+
+    def __init__(self, mode: str, alias_check: str = "strict"):
+        self.mode = mode
+        self.alias_check = alias_check
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        if mode == "overlap":
+            self.smem_plan.buffer("Y", cutlass.Int32, align=128, overlaps=x)
+        self.meta = Ring(2, Threads, Threads, buffer=x)
+
+    def layouts(self):
+        layout = cute.make_layout((32, 2))
+        return {"X": layout, "Y": layout} if self.mode == "overlap" else {"X": layout}
+
+    @role(warps=0)
+    @cute.jit
+    def prep(self, ctx, *, meta: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with meta.produce() as h:
+                h.access(write=True)
+        return meta
+
+    @role(warps=1)
+    @cute.jit
+    def softmax(self, ctx, *, meta: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with meta.consume() as h:
+                h.access(read=True)
+        if cutlass.const_expr(self.mode == "bound"):
+            self.buffer("X")[1, 1] = cutlass.Int32(0)
+        return meta
+
+    @role(warps=2)
+    @cute.jit
+    def mma(self, ctx):
+        if cutlass.const_expr(self.mode == "opted_out"):
+            with unchecked("raw-buffer", reason=RAW_BUFFER_REASON):
+                x = self.buffer("X")
+            x[0, 1] = x[0, 0]
+        elif cutlass.const_expr(self.mode in ("unbound", "overlap")):
+            x = self.buffer("Y" if self.mode == "overlap" else "X")
+            x[0, 1] = x[0, 0]
+
+
+@pytest.mark.parametrize(
+    "mode, alias_check, expected",
+    [
+        pytest.param("unbound", "strict", ("X",), id="unbound"),
+        pytest.param("unbound", "off", (), id="unbound_off"),
+        pytest.param("overlap", "strict", ("Y",), id="overlap"),
+        pytest.param("bound", "strict", (), id="bound"),
+        pytest.param("opted_out", "strict", (), id="opted_out"),
+    ],
+)
+def test_unbound_buffer_listing(mode, alias_check, expected):
+    op = UnboundBufferReader(mode, alias_check)
+    _, warned = compile_quietly(op, compile_probe.__wrapped__)
+    assert warned == [], warned
+    assert op.checks().unbound_buffers == expected, op.describe()
+    text = op.describe()
+    if expected:
+        assert re.search(rf"unbound buffer: self\.buffer\('{expected[0]}'\).* by mma, not bound to meta:", text), text
+    else:
+        assert "unbound buffer" not in text, text
+    if mode == "opted_out":
+        assert re.search(rf"unchecked raw-buffer @ .*: mma: '{RAW_BUFFER_REASON}' -> self\.buffer\('X'\) at ", text), (
+            text
+        )
